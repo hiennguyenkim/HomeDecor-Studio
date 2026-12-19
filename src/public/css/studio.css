@@ -199,6 +199,28 @@ a:hover {
   font-size: 0.72rem;
   padding: 0.2rem 0.45rem;
   white-space: nowrap;
+  max-width: 175px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (min-width: 1025px) {
+  .header-inner {
+    flex-wrap: nowrap;
+    gap: 0.4rem 0.5rem;
+  }
+  .main-nav {
+    flex-wrap: nowrap;
+    min-width: 0;
+  }
+  .nav-link {
+    padding: 0.4rem 0.34rem;
+    font-size: 0.8rem;
+  }
+  .site-header .header-actions {
+    flex-wrap: nowrap;
+    flex-shrink: 0;
+  }
 }
 
 .inline-form {
@@ -865,6 +887,10 @@ tr:last-child td {
 .studio-canvas-wrap:focus-visible {
   outline: 3px solid var(--accent-walnut);
   outline-offset: 2px;
+}
+
+.studio-draft-form-grid {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .studio-draft-actions {

@@ -1,6 +1,6 @@
 # HomeDecor Studio — Production Release Candidate (`hds-prod-release-candidate`)
 
-> **Updated Handover Entry Point:** See [README.md](./README.md), [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md), and [docs/RELEASE_NOTES.md](./docs/RELEASE_NOTES.md) for current `HDS-FINAL-04` setup, test commands (`npm test` runs suites `01..10`), and handover documentation. The table below retains the historical `GOLD RC` + `HDS-FINAL-01` record.
+> **Updated Handover Entry Point:** See [README.md](./README.md), [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md), and [docs/RELEASE_NOTES.md](./docs/RELEASE_NOTES.md) for current `HDS-FINAL-07` setup, test commands (`npm test` runs suites `01..11`, `53` tests; `npm run test:live-mysql` runs `06.1..06.11`, `11` tests), and handover documentation. The sections below retain the historical `GOLD RC` + `HDS-FINAL-01` snapshot record.
 
 
 > **GOLD RC Status:** `GOLD RC — ACCEPTED / DEMO READY` (Real MySQL 8.4.13 qualified over TLSv1.3)
@@ -21,7 +21,7 @@ npm ci --omit=optional
 # 2. Verify MySQL 8.4 DDL migrations, rollbacks & schema invariants
 npm run migrate:dry-run
 
-# 3. Run full automated offline test suites (25 tests across 6 suites, 0 skipped)
+# 3. Run full automated offline test suites (historical HDS-FINAL-01: 25 tests / 6 suites; current: 53/53 across suites 01..11)
 npm test
 
 # 4. Run ODG-06 commercial asset gate verifier (reports honest 0/47 BLOCKED until licensed assets exist)
@@ -36,7 +36,7 @@ npm audit --omit=optional
 
 ```powershell
 # Load least-privilege hds_rc_app DPAPI credential into current process only, then run:
-#   npm run test:live-mysql   (8/8 live MySQL 8.4 integration, concurrency, XOR triggers, Finance & Privacy tests)
+#   npm run test:live-mysql   (historical HDS-FINAL-01: 8/8; current: 11/11 covering 06.1..06.11 over TLSv1.3)
 #   npm start                 (live storefront + Preview Studio 2.5D + Admin on STORAGE_DRIVER=mysql)
 ```
 

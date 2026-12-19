@@ -4,7 +4,7 @@
 [![MySQL 8.4](https://img.shields.io/badge/MySQL-8.4%20InnoDB-00758F)](#mysql-84-setup-and-migrations)
 [![Dependencies](https://img.shields.io/badge/npm%20audit-0%20vulnerabilities-2f5d46)](#testing-and-verification)
 
-> **Status:** `FULL PRODUCT — END-TO-END / GITHUB HANDOVER READY` *(Isolated Release Candidate)*
+> **Status:** `FULL PRODUCT — END-TO-END ACCEPTED / GITHUB RELEASE VERIFIED` *(Isolated Release Candidate)*
 > **Not Production-Released:** External commercial blockers (`ODG-06` 0/47 licensed assets, `PayOS Live`, `Private Room Upload`, `AI Vision`, formal Legal sign-off, and Linux Reverse Proxy/SIGTERM verification) remain explicitly **`BLOCKED`** — see [Known Limitations & External Blockers](#known-limitations-and-external-blockers).
 
 HomeDecor Studio is a Node.js (Express + EJS + MySQL 8.4) B2C furniture e-commerce application integrated with an interactive **Preview Your Space 2.5D Studio** built on **Fabric.js 7.4.0** (served locally under strict Content-Security-Policy with zero CDN dependencies).
@@ -64,8 +64,19 @@ HomeDecor Studio is a Node.js (Express + EJS + MySQL 8.4) B2C furniture e-commer
 │   ├── views/                          # 22 SSR EJS views & partials
 │   └── workers/backgroundWorker.js
 ├── tests/
-│   ├── 01..10_*.test.js                # Offline unit, integration, concurrency, ops & feature suites
-│   └── live_mysql84/06_live_mysql84_qualification.test.js
+│   ├── 01_unit_runtime_and_security.test.js
+│   ├── 02_unit_frozen_domain_and_sql_contracts.test.js
+│   ├── 03_integration_auth_catalog_cart_checkout.test.js
+│   ├── 04_integration_webhooks_outbox_studio_admin.test.js
+│   ├── 05_concurrency_load_and_resilience.test.js
+│   ├── 06_production_readiness_and_ops.test.js
+│   ├── 07_zero_ddl_wave_a_b_qualification.test.js
+│   ├── 08_defect_closure_def01_to_def10.test.js
+│   ├── 09_hds_final03_features.test.js
+│   ├── 10_hds_final04_handover.test.js
+│   ├── 11_hds_final05_draft_v2_and_ui.test.js
+│   ├── _helpers.js
+│   └── live_mysql84/06_live_mysql84_qualification.test.js  # Live MySQL 8.4 tests (06.1..06.11)
 ├── .env.example
 ├── .gitignore
 ├── Dockerfile
@@ -92,7 +103,7 @@ npm ci --omit=optional
 # 2. Validate SQL migrations, rollbacks & schema invariants (offline)
 npm run migrate:dry-run
 
-# 3. Run ALL offline test suites (01..10)
+# 3. Run ALL 11 offline test suites (01..11 — 53 tests)
 npm test
 
 # 4. Start storefront locally on http://127.0.0.1:3100
@@ -159,22 +170,32 @@ Health & observability endpoints:
 ## Testing and Verification
 
 ```bash
-# Offline test suites 01..10 (unit, security, SQL contracts, integrations, concurrency, ops, Wave A/B, defects, HDS-FINAL-03/04)
+# Offline test suites 01..11 (53 tests: runtime/security, SQL contracts, integrations, concurrency, ops, Wave A/B, DEF-01..10, HDS-FINAL-03/04/05 draftJson v2 & UI closure)
 npm test
 
-# Dependency security audits
+# Targeted offline subsets defined in package.json
+npm run test:unit          # suites 01, 02, 06
+npm run test:integration   # suites 03, 04, 07
+npm run test:resilience    # suite 05
+
+# Dependency security audits (runtime dependencies and full lockfile without optional deps)
 npm audit --omit=dev
 npm audit --omit=optional
 
-# Migration checksum & invariant dry-run
+# Migration SQL checksum, rollback & schema invariant dry-run (offline, no DB writes)
 npm run migrate:dry-run
+
+# Single-pass background worker (outbox drain, PayOS 15m expiry, upload TTL purge, expired session cleanup)
+npm run worker:once
 
 # Commercial asset gate verifier (reports honest 0/47 BLOCKED until licensed assets are supplied)
 npm run verify:odg06
 
-# Live MySQL 8.4 integration & concurrency qualification (requires RUN_LIVE_MYSQL84_TESTS=true + MySQL TLS env vars)
+# Live MySQL 8.4 integration & concurrency qualification (06.1..06.11 — 11 tests; requires RUN_LIVE_MYSQL84_TESTS=true + MySQL TLS env vars)
 npm run test:live-mysql
 ```
+
+Live MySQL 8.4 qualification (`tests/live_mysql84/06_live_mysql84_qualification.test.js`) covers `06.1..06.11`: parameterized SQL runtime & TLS readiness (`06.1`), commerce CRUD & ACID (`06.2`), `10/3` oversell race (`06.3`), 10-way idempotency & 5-way cancel double-restore guard (`06.4`), PayOS sandbox webhooks `RC-05` (`06.5`), Outbox `CAS` fencing & DLQ replay (`06.6`), Studio drafts & `uploaded_rooms` XOR triggers (`06.7`), Finance Reconciliation, DSAR & TTL purge (`06.8`), official PayOS v2 `data` conformance (`06.9`), Wave A/B Zero-DDL, `scrypt -> bcryptjs` rehash, `ADR-06` manual reconcile & `GET_LOCK` worker (`06.10`), and legacy `draftJson v1` read invariance → explicit `PUT` upgrade to `v2` with safe teardown (`06.11`).
 
 ---
 
