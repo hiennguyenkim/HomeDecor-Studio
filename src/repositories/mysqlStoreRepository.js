@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const { acquirePoolConnection, closePoolGracefully } = require('../config/dbPool');
 const { verifyTlsSocketIdentity } = require('../config/mysqlTls');
 const { withTransaction: withFnd02Transaction } = require('../infra/dbTransaction');
+const { verifyPayOsLiveSchema004 } = require('../infra/payosSchemaVerifier');
 const { MYSQL_INIT_TIMEZONE_SQL, formatUtcPlus7Iso } = require('../config/timezone');
 
 /**
@@ -33,6 +34,8 @@ const MYSQL_SQL_CONTRACTS = Object.freeze({
     'INSERT INTO payment_webhook_events (webhook_event_id, payment_transaction_id, order_id, event_type, provider_sequence, provider_event_at, amount_vnd, outcome, payload_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
   CLAIM_OUTBOX_FOR_UPDATE:
     "SELECT id, event_id, aggregate_type, aggregate_id, event_type, idempotency_key, payload_json, status, fencing_token, retry_count, max_retries FROM core_outbox_events WHERE status = 'PENDING' AND available_at <= NOW(3) ORDER BY id ASC LIMIT 1 FOR UPDATE SKIP LOCKED",
+  CLAIM_OUTBOX_TIDB_SELECT:
+    "SELECT id, event_id, aggregate_type, aggregate_id, event_type, idempotency_key, payload_json, status, fencing_token, retry_count, max_retries FROM core_outbox_events WHERE status = 'PENDING' AND available_at <= NOW(3) ORDER BY id ASC LIMIT 5",
   CLAIM_OUTBOX_UPDATE_CAS:
     "UPDATE core_outbox_events SET status = 'PROCESSING', fencing_token = fencing_token + 1, claimed_by = ?, updated_at = NOW(3) WHERE id = ? AND status = 'PENDING' AND fencing_token = ?",
   PUBLISH_OUTBOX_FENCED_CAS:
@@ -44,6 +47,16 @@ const MYSQL_SQL_CONTRACTS = Object.freeze({
 });
 
 const PAYOS_SANDBOX_TAG = 'SIMULATED_SANDBOX_ADAPTER_LIVE_PAYOS_PENDING_PO_FINANCE';
+
+function assertUploadedRoomXor(userId, guestToken) {
+  const hasUser = userId !== null && userId !== undefined && String(userId).trim() !== '';
+  const hasGuest = guestToken !== null && guestToken !== undefined && String(guestToken).trim() !== '';
+  if (hasUser === hasGuest) {
+    const xorErr = new Error('uploaded_rooms requires exactly one principal: user_id XOR guest_token');
+    xorErr.code = 'SINGLE_PRINCIPAL_VIOLATION';
+    throw xorErr;
+  }
+}
 
 function buildLockProductsSql(count) {
   if (!Number.isInteger(count) || count < 1 || count > 200) {
@@ -246,9 +259,12 @@ function mapOrderItemRow(r) {
   };
 }
 
-function mapPaymentRow(r, order = null) {
+function mapPaymentRow(r, order = null, bankQrSimulationEnabled = false) {
   if (!r) return null;
   const isPayOs = r.method === 'PAYOS';
+  const isBankQr = r.method === 'BANK_TRANSFER_QR';
+  const rawExpires = r.expires_at ? fromMysqlDatetime3(r.expires_at) : null;
+  const expiresAt = rawExpires || (order ? order.expiresAt : null);
   return {
     id: r.id,
     orderId: r.order_id,
@@ -259,12 +275,35 @@ function mapPaymentRow(r, order = null) {
     refundAmountVnd: r.refund_amount_vnd !== null && r.refund_amount_vnd !== undefined ? String(r.refund_amount_vnd) : null,
     transactionId: r.transaction_id || null,
     refundTransactionId: r.refund_transaction_id || null,
+    paymentReference: r.payment_reference || null,
+    paymentLinkId: r.payment_link_id || null,
+    payosOrderCode:
+      r.payos_order_code !== null && r.payos_order_code !== undefined ? Number(r.payos_order_code) : null,
+    qrCode: r.qr_code || null,
+    qrPayload: r.qr_code || null,
+    bankBin: r.bank_bin || null,
+    beneficiaryAccountMasked: r.beneficiary_account_masked || null,
+    reconciliationSource: r.reconciliation_source || 'NONE',
     providerSequence: Number(r.provider_sequence || 0),
     providerEventAt: fromMysqlDatetime3(r.provider_event_at),
     paidAt: fromMysqlDatetime3(r.paid_at),
-    checkoutUrl: isPayOs && order ? `/orders/${order.id}?sandboxPayos=${encodeURIComponent(order.orderCode)}` : null,
-    expiresAt: order ? order.expiresAt : null,
-    qualificationNotice: isPayOs ? PAYOS_SANDBOX_TAG : 'COD_LOCAL_NATIVE',
+    checkoutUrl:
+      r.checkout_url ||
+      (isPayOs && r.provider_mode !== 'PAYOS_LIVE' && order
+        ? `/orders/${order.id}?sandboxPayos=${encodeURIComponent(order.orderCode)}`
+        : null),
+    expiresAt,
+    expiresAtMs: expiresAt ? Date.parse(expiresAt) : null,
+    expectedAmountVnd: String(r.amount_vnd),
+    qualificationNotice: isPayOs
+      ? r.provider_mode === 'PAYOS_LIVE'
+        ? 'PAYOS_LIVE'
+        : PAYOS_SANDBOX_TAG
+      : isBankQr
+        ? bankQrSimulationEnabled
+          ? 'BANK_QR_TEST_SIMULATED_ONLY'
+          : 'BANK_QR_AUTO_PENDING_OWNER_VERIFICATION'
+        : 'COD_LOCAL_NATIVE',
     createdAt: fromMysqlDatetime3(r.created_at),
     updatedAt: fromMysqlDatetime3(r.updated_at),
   };
@@ -378,7 +417,12 @@ function mapAssetSlotRow(r) {
   };
 }
 
-function createMysqlStoreRepository({ pool, dbConfig = null, allowUnmanagedPoolForUnitTests = false }) {
+function createMysqlStoreRepository({
+  pool,
+  dbConfig = null,
+  bankQrSimulationEnabled = false,
+  allowUnmanagedPoolForUnitTests = false,
+}) {
   if (!pool) {
     const err = new Error('MySQL repository requires an active managed createDatabasePool() instance');
     err.code = 'MYSQL_POOL_REQUIRED';
@@ -458,7 +502,7 @@ function createMysqlStoreRepository({ pool, dbConfig = null, allowUnmanagedPoolF
       return orders.map((order) => ({
         order,
         items: itemsByOrder.get(order.id) || [],
-        payment: mapPaymentRow(paymentRowByOrder.get(order.id) || null, order),
+        payment: mapPaymentRow(paymentRowByOrder.get(order.id) || null, order, bankQrSimulationEnabled),
       }));
     };
 
@@ -1176,23 +1220,61 @@ function createMysqlStoreRepository({ pool, dbConfig = null, allowUnmanagedPoolF
           );
         }
 
-        await exec(
-          'INSERT INTO payments (id, order_id, method, provider_mode, status, amount_vnd, refund_amount_vnd, transaction_id, refund_transaction_id, provider_sequence, provider_event_at, paid_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-          [
-            payment.id,
-            order.id,
-            payment.method,
-            payment.providerMode,
-            payment.status,
-            String(payment.amountVnd),
-            payment.refundAmountVnd !== null && payment.refundAmountVnd !== undefined ? String(payment.refundAmountVnd) : null,
-            payment.transactionId || null,
-            payment.refundTransactionId || null,
-            Number(payment.providerSequence || 0),
-            toMysqlDatetime3(payment.providerEventAt),
-            toMysqlDatetime3(payment.paidAt),
-          ]
-        );
+        const needsMig004Columns =
+          payment.method === 'BANK_TRANSFER_QR' ||
+          Boolean(payment.paymentReference) ||
+          payment.providerMode === 'PAYOS_LIVE' ||
+          Boolean(payment.paymentLinkId) ||
+          (payment.payosOrderCode !== null && payment.payosOrderCode !== undefined) ||
+          Boolean(payment.checkoutUrl);
+
+        if (needsMig004Columns) {
+          // Requires migration 004 applied on target DB (zero impact on legacy COD/PAYOS simulated 20-table schema)
+          await exec(
+            'INSERT INTO payments (id, order_id, method, provider_mode, status, amount_vnd, refund_amount_vnd, transaction_id, refund_transaction_id, payment_reference, payment_link_id, payos_order_code, checkout_url, qr_code, bank_bin, beneficiary_account_masked, reconciliation_source, provider_sequence, provider_event_at, paid_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [
+              payment.id,
+              order.id,
+              payment.method,
+              payment.providerMode,
+              payment.status,
+              String(payment.amountVnd),
+              payment.refundAmountVnd !== null && payment.refundAmountVnd !== undefined ? String(payment.refundAmountVnd) : null,
+              payment.transactionId || null,
+              payment.refundTransactionId || null,
+              payment.paymentReference || null,
+              payment.paymentLinkId || null,
+              payment.payosOrderCode !== null && payment.payosOrderCode !== undefined ? String(payment.payosOrderCode) : null,
+              payment.checkoutUrl || null,
+              payment.qrCode || payment.qrPayload || null,
+              payment.bankBin || null,
+              payment.beneficiaryAccountMasked || null,
+              payment.reconciliationSource || 'NONE',
+              Number(payment.providerSequence || 0),
+              toMysqlDatetime3(payment.providerEventAt),
+              toMysqlDatetime3(payment.paidAt),
+              toMysqlDatetime3(payment.expiresAt),
+            ]
+          );
+        } else {
+          await exec(
+            'INSERT INTO payments (id, order_id, method, provider_mode, status, amount_vnd, refund_amount_vnd, transaction_id, refund_transaction_id, provider_sequence, provider_event_at, paid_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [
+              payment.id,
+              order.id,
+              payment.method,
+              payment.providerMode,
+              payment.status,
+              String(payment.amountVnd),
+              payment.refundAmountVnd !== null && payment.refundAmountVnd !== undefined ? String(payment.refundAmountVnd) : null,
+              payment.transactionId || null,
+              payment.refundTransactionId || null,
+              Number(payment.providerSequence || 0),
+              toMysqlDatetime3(payment.providerEventAt),
+              toMysqlDatetime3(payment.paidAt),
+            ]
+          );
+        }
 
         return dao.findOrderById(order.id);
       },
@@ -1274,7 +1356,7 @@ function createMysqlStoreRepository({ pool, dbConfig = null, allowUnmanagedPoolF
         const clean = String(transactionId || '').trim();
         if (!clean) return null;
         const rows = await exec('SELECT * FROM payments WHERE transaction_id = ? LIMIT 1', [clean]);
-        return Array.isArray(rows) && rows[0] ? mapPaymentRow(rows[0]) : null;
+        return Array.isArray(rows) && rows[0] ? mapPaymentRow(rows[0], null, bankQrSimulationEnabled) : null;
       },
 
       async updatePaymentByOrderId(orderId, patch) {
@@ -1284,6 +1366,11 @@ function createMysqlStoreRepository({ pool, dbConfig = null, allowUnmanagedPoolF
           status: 'status',
           transactionId: 'transaction_id',
           refundTransactionId: 'refund_transaction_id',
+          paymentLinkId: 'payment_link_id',
+          payosOrderCode: 'payos_order_code',
+          checkoutUrl: 'checkout_url',
+          qrCode: 'qr_code',
+          reconciliationSource: 'reconciliation_source',
           providerSequence: 'provider_sequence',
         };
         for (const [jsKey, col] of Object.entries(directCols)) {
@@ -1306,7 +1393,7 @@ function createMysqlStoreRepository({ pool, dbConfig = null, allowUnmanagedPoolF
         }
         if (sets.length === 0) {
           const rows = await exec('SELECT * FROM payments WHERE order_id = ? LIMIT 1', [orderId]);
-          return Array.isArray(rows) && rows[0] ? mapPaymentRow(rows[0]) : null;
+          return Array.isArray(rows) && rows[0] ? mapPaymentRow(rows[0], null, bankQrSimulationEnabled) : null;
         }
         sets.push('updated_at = NOW(3)');
         params.push(orderId);
@@ -1323,7 +1410,7 @@ function createMysqlStoreRepository({ pool, dbConfig = null, allowUnmanagedPoolF
           throw err;
         }
         const rows = await exec('SELECT * FROM payments WHERE order_id = ? LIMIT 1', [orderId]);
-        return Array.isArray(rows) && rows[0] ? mapPaymentRow(rows[0]) : null;
+        return Array.isArray(rows) && rows[0] ? mapPaymentRow(rows[0], null, bankQrSimulationEnabled) : null;
       },
 
       async findWebhookEventById(webhookEventId) {
@@ -1365,6 +1452,188 @@ function createMysqlStoreRepository({ pool, dbConfig = null, allowUnmanagedPoolF
             )
           : await exec('SELECT * FROM payment_webhook_events ORDER BY received_at DESC, webhook_event_id DESC');
         return (rows || []).map(mapWebhookRow);
+      },
+
+      // --- Bank Transfer QR & Unified Payment Verification Engine Contract (Draft Migration 004 — NOT applied yet) ---
+      async findBankNotificationBySourceEventId(sourceEventId) {
+        const rows = await exec(
+          'SELECT * FROM bank_payment_notifications WHERE source_event_id = ? LIMIT 1',
+          [String(sourceEventId || '')]
+        );
+        if (!Array.isArray(rows) || !rows[0]) return null;
+        const r = rows[0];
+        return {
+          sourceEventId: r.source_event_id,
+          source: r.source,
+          bankTransactionId: r.bank_transaction_id || null,
+          direction: r.direction,
+          amountVnd: r.amount_vnd !== null && r.amount_vnd !== undefined ? String(r.amount_vnd) : null,
+          paymentReference: r.payment_reference || null,
+          recipientAccountHash: r.recipient_account_hash || null,
+          senderTrusted: Boolean(r.sender_trusted),
+          payloadHash: r.payload_hash,
+          outcome: r.outcome,
+          orderId: r.order_id || null,
+          occurredAtIso: fromMysqlDatetime3(r.occurred_at),
+          receivedAt: fromMysqlDatetime3(r.received_at),
+        };
+      },
+
+      async findAppliedBankTransactionById(bankTransactionId) {
+        const clean = String(bankTransactionId || '').trim().toUpperCase();
+        if (!clean) return null;
+        const lockClause = inTransaction ? ' FOR UPDATE' : '';
+        const rows = await exec(
+          `SELECT * FROM bank_payment_notifications WHERE bank_transaction_id = ? AND outcome = 'APPLIED' LIMIT 1${lockClause}`,
+          [clean]
+        );
+        if (!Array.isArray(rows) || !rows[0]) return null;
+        return {
+          sourceEventId: rows[0].source_event_id,
+          source: rows[0].source,
+          bankTransactionId: rows[0].bank_transaction_id,
+          orderId: rows[0].order_id || null,
+          outcome: rows[0].outcome,
+        };
+      },
+
+      async findPaymentIntentByReference(paymentReference) {
+        const clean = String(paymentReference || '').trim().toUpperCase();
+        if (!clean) return null;
+        // Canonical lock order: ALWAYS lock `orders` FIRST, then `payments` SECOND
+        // to match transitionOrder() (cancel/refund) and eliminate AB/BA deadlocks.
+        const refLookup = await exec(
+          'SELECT order_id FROM payments WHERE payment_reference = ? LIMIT 1',
+          [clean]
+        );
+        if (!Array.isArray(refLookup) || !refLookup[0]) return null;
+        const orderId = refLookup[0].order_id;
+        const bundle = await dao.findOrderById(orderId);
+        if (!bundle) return null;
+        const lockClause = inTransaction ? ' FOR UPDATE' : '';
+        const pRows = await exec(
+          `SELECT * FROM payments WHERE order_id = ? LIMIT 1${lockClause}`,
+          [orderId]
+        );
+        if (
+          !Array.isArray(pRows) ||
+          !pRows[0] ||
+          !pRows[0].payment_reference ||
+          String(pRows[0].payment_reference).trim().toUpperCase() !== clean
+        ) {
+          return null;
+        }
+        return {
+          order: bundle.order,
+          payment: mapPaymentRow(pRows[0], bundle.order, bankQrSimulationEnabled),
+        };
+      },
+
+      async recordBankNotification(n) {
+        try {
+          await exec(
+            'INSERT INTO bank_payment_notifications (source_event_id, source, bank_transaction_id, direction, amount_vnd, payment_reference, recipient_account_hash, sender_trusted, payload_hash, outcome, order_id, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [
+              String(n.sourceEventId),
+              n.source,
+              n.bankTransactionId ? String(n.bankTransactionId).trim().toUpperCase() : null,
+              n.direction || 'UNKNOWN',
+              n.amountVnd !== null && n.amountVnd !== undefined ? String(n.amountVnd) : null,
+              n.paymentReference ? String(n.paymentReference).trim().toUpperCase() : null,
+              n.recipientAccountHash || null,
+              n.senderTrusted ? 1 : 0,
+              n.payloadHash || '',
+              n.outcome,
+              n.orderId || null,
+              toMysqlDatetime3(n.occurredAtIso),
+            ]
+          );
+          return { inserted: true };
+        } catch (err) {
+          if (err && (err.code === 'ER_DUP_ENTRY' || err.errno === 1062)) {
+            const existing = await dao.findBankNotificationBySourceEventId(n.sourceEventId);
+            return { inserted: false, existing };
+          }
+          throw err;
+        }
+      },
+
+      async listBankNotifications({ outcome = null } = {}) {
+        const rows = outcome
+          ? await exec('SELECT * FROM bank_payment_notifications WHERE outcome = ? ORDER BY received_at DESC LIMIT 100', [outcome])
+          : await exec('SELECT * FROM bank_payment_notifications ORDER BY received_at DESC LIMIT 100');
+        return (rows || []).map((r) => ({
+          sourceEventId: r.source_event_id,
+          source: r.source,
+          bankTransactionId: r.bank_transaction_id || null,
+          direction: r.direction,
+          amountVnd: r.amount_vnd !== null && r.amount_vnd !== undefined ? String(r.amount_vnd) : null,
+          paymentReference: r.payment_reference || null,
+          outcome: r.outcome,
+          orderId: r.order_id || null,
+          receivedAt: fromMysqlDatetime3(r.received_at),
+        }));
+      },
+
+      async markOrderManualReview(orderId, reconciliationStatus = 'MANUAL_REVIEW') {
+        await exec(
+          'UPDATE orders SET reconciliation_status = ?, updated_at = NOW(3) WHERE id = ?',
+          [reconciliationStatus, orderId]
+        );
+        const rows = await exec('SELECT * FROM orders WHERE id = ? LIMIT 1', [orderId]);
+        return Array.isArray(rows) && rows[0] ? mapOrderRow(rows[0]) : null;
+      },
+
+      async applyBankTransferPayment({ orderId, paymentId, bankTransactionId, reconciliationSource, occurredAtIso }) {
+        const cleanTx = String(bankTransactionId || '').trim().toUpperCase();
+        // Update `payments` FIRST (holds UNIQUE transaction_id index) so a duplicate tx error
+        // NEVER leaves `orders.status='PAID'` paired with `payments.status='PENDING'`.
+        try {
+          const payRes = await exec(
+            "UPDATE payments SET status = 'PAID', transaction_id = ?, reconciliation_source = ?, provider_sequence = provider_sequence + 1, provider_event_at = ?, paid_at = ?, updated_at = NOW(3) WHERE id = ? AND order_id = ? AND status = 'PENDING'",
+            [
+              cleanTx,
+              reconciliationSource,
+              toMysqlDatetime3(occurredAtIso),
+              toMysqlDatetime3(occurredAtIso),
+              paymentId,
+              orderId,
+            ]
+          );
+          if (Number((payRes && payRes.affectedRows) || 0) !== 1) {
+            const conflict = new Error('Payment intent is no longer PENDING for bank transfer settlement');
+            conflict.code = 'CONCURRENT_PAYMENT_CONFLICT';
+            conflict.statusCode = 409;
+            throw conflict;
+          }
+        } catch (err) {
+          if (err && (err.code === 'ER_DUP_ENTRY' || err.errno === 1062)) {
+            const dup = new Error('Duplicate bank transaction_id');
+            dup.code = 'DUPLICATE_PROVIDER_EVIDENCE_REF';
+            dup.statusCode = 409;
+            throw dup;
+          }
+          throw err;
+        }
+        const orderRes = await exec(
+          "UPDATE orders SET status = 'PAID', reconciliation_status = 'AUTO_MATCHED', updated_at = NOW(3) WHERE id = ? AND status = 'PENDING'",
+          [orderId]
+        );
+        if (Number((orderRes && orderRes.affectedRows) || 0) !== 1) {
+          const conflict = new Error('Order is no longer PENDING for bank transfer settlement');
+          conflict.code = 'CONCURRENT_PAYMENT_CONFLICT';
+          conflict.statusCode = 409;
+          throw conflict;
+        }
+        return dao.findOrderById(orderId);
+      },
+
+      async appendAuditEvent({ action, entityType, entityId, actorRole = 'SYSTEM', actorUserId = null, correlationId = null, metadata = {} }) {
+        return dao.appendAuditLog({ actorUserId, actorRole, action, entityType, entityId, correlationId, metadata });
+      },
+
+      async enqueueOutboxEvent({ eventType, aggregateType = 'ORDER', aggregateId, idempotencyKey, payload = {} }) {
+        return dao.insertOutboxEvent({ aggregateType, aggregateId, eventType, idempotencyKey, payload });
       },
 
       // --- Inventory & Audit Ledgers ---
@@ -1472,6 +1741,7 @@ function createMysqlStoreRepository({ pool, dbConfig = null, allowUnmanagedPoolF
       },
 
       async createUploadedRoomRecord(rec) {
+        assertUploadedRoomXor(rec && rec.userId, rec && rec.guestToken);
         const id = rec.id || crypto.randomUUID();
         try {
           await exec(
@@ -1501,6 +1771,7 @@ function createMysqlStoreRepository({ pool, dbConfig = null, allowUnmanagedPoolF
       },
 
       async updateUploadedRoomPrincipals(id, { userId = null, guestToken = null }) {
+        assertUploadedRoomXor(userId, guestToken);
         try {
           await exec('UPDATE uploaded_rooms SET user_id = ?, guest_token = ? WHERE id = ?', [
             userId,
@@ -1571,10 +1842,11 @@ function createMysqlStoreRepository({ pool, dbConfig = null, allowUnmanagedPoolF
           const result = await workFn();
           return { acquired: true, result };
         }
+        const lockTimeoutSec = dbConfig && dbConfig.dialect === 'tidb' ? 1 : 0;
         const lease = await acquirePoolConnection(pool);
         let lockAcquired = false;
         try {
-          const [rows] = await lease.querySql('SELECT GET_LOCK(?, 0) AS locked', [safeLock]);
+          const [rows] = await lease.querySql('SELECT GET_LOCK(?, ?) AS locked', [safeLock, lockTimeoutSec]);
           lockAcquired = Number(rows && rows[0] && rows[0].locked) === 1;
           if (!lockAcquired) {
             lease.releaseOnce();
@@ -1613,31 +1885,41 @@ function createMysqlStoreRepository({ pool, dbConfig = null, allowUnmanagedPoolF
       },
 
       async claimNextPendingOutboxEvent(workerId) {
+        const isTidb = Boolean(dbConfig && dbConfig.dialect === 'tidb');
         const runClaim = async (claimExec) => {
-          const [rows] = await claimExec.query(MYSQL_SQL_CONTRACTS.CLAIM_OUTBOX_FOR_UPDATE, []);
+          const selectSql = isTidb
+            ? MYSQL_SQL_CONTRACTS.CLAIM_OUTBOX_TIDB_SELECT
+            : MYSQL_SQL_CONTRACTS.CLAIM_OUTBOX_FOR_UPDATE;
+          const [rows] = await claimExec.query(selectSql, []);
           if (!Array.isArray(rows) || rows.length === 0) return null;
-          const row = rows[0];
-          const expectedFence = Number(row.fencing_token);
-          const [upd] = await claimExec.query(MYSQL_SQL_CONTRACTS.CLAIM_OUTBOX_UPDATE_CAS, [
-            workerId,
-            row.id,
-            expectedFence,
-          ]);
-          if (!upd || Number(upd.affectedRows) !== 1) return null;
-          return {
-            id: Number(row.id),
-            eventId: row.event_id,
-            aggregateType: row.aggregate_type,
-            aggregateId: row.aggregate_id,
-            eventType: row.event_type,
-            idempotencyKey: row.idempotency_key,
-            payload: parseJsonColumn(row.payload_json, {}),
-            status: 'PROCESSING',
-            fencingToken: expectedFence + 1,
-            claimedBy: workerId,
-            retryCount: Number(row.retry_count),
-            maxRetries: Number(row.max_retries),
-          };
+
+          // On TiDB (no SKIP LOCKED), attempt optimistic CAS across up to 5 oldest PENDING rows.
+          const candidates = isTidb ? rows : [rows[0]];
+          for (const row of candidates) {
+            const expectedFence = Number(row.fencing_token);
+            const [upd] = await claimExec.query(MYSQL_SQL_CONTRACTS.CLAIM_OUTBOX_UPDATE_CAS, [
+              workerId,
+              row.id,
+              expectedFence,
+            ]);
+            if (upd && Number(upd.affectedRows) === 1) {
+              return {
+                id: Number(row.id),
+                eventId: row.event_id,
+                aggregateType: row.aggregate_type,
+                aggregateId: row.aggregate_id,
+                eventType: row.event_type,
+                idempotencyKey: row.idempotency_key,
+                payload: parseJsonColumn(row.payload_json, {}),
+                status: 'PROCESSING',
+                fencingToken: expectedFence + 1,
+                claimedBy: workerId,
+                retryCount: Number(row.retry_count),
+                maxRetries: Number(row.max_retries),
+              };
+            }
+          }
+          return null;
         };
 
         // On a managed real MySQL pool outside an active tx, wrap SELECT ... FOR UPDATE SKIP LOCKED + CAS UPDATE in a transaction
@@ -1754,6 +2036,7 @@ function createMysqlStoreRepository({ pool, dbConfig = null, allowUnmanagedPoolF
     driver: 'mysql',
     qualificationTag: 'MYSQL_8_4_PARAMETERIZED_SQL_REPOSITORY',
     withTransaction,
+    verifyPayOsLiveSchema004: () => verifyPayOsLiveSchema004(pool),
     ...makeDao(rootExecutor, { inTransaction: false }),
     async close() {
       if (isManagedDatabasePool) {

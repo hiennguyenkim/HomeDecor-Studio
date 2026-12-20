@@ -3,9 +3,33 @@
 const express = require('express');
 const { requireAuth, requireAdmin } = require('../middlewares/authMiddleware');
 const { createRateLimitMiddleware } = require('../middlewares/rateLimitMiddleware');
+const { createUpstashRedisRateLimitStore } = require('../infra/distributedRateLimitStore');
 
 function createRouter({ healthController, apiController, webController, config, metrics }) {
   const router = express.Router();
+
+  const requiresDistributedRateLimit = Boolean(
+    config.server && config.server.requiresDistributedRateLimit
+  );
+  const sharedRateLimitStore =
+    config.server &&
+    config.server.rateLimitStore === 'upstash_redis' &&
+    config.server.upstashRedisRestUrl &&
+    config.server.upstashRedisRestToken
+      ? createUpstashRedisRateLimitStore({
+          restUrl: config.server.upstashRedisRestUrl,
+          restToken: config.server.upstashRedisRestToken,
+          failClosed: true,
+        })
+      : null;
+  if (requiresDistributedRateLimit && !sharedRateLimitStore) {
+    throw Object.assign(
+      new Error(
+        'Distributed Upstash Redis rate-limit store is mandatory in Production or when REQUIRE_DISTRIBUTED_RATE_LIMIT=true'
+      ),
+      { code: 'DISTRIBUTED_RATE_LIMIT_REQUIRED' }
+    );
+  }
 
   const authRateLimit = createRateLimitMiddleware({
     enabled: config.server.rateLimitEnabled,
@@ -13,6 +37,7 @@ function createRouter({ healthController, apiController, webController, config, 
     maxRequests: 20,
     keyPrefix: 'auth',
     metrics,
+    store: sharedRateLimitStore,
   });
 
   const checkoutUploadRateLimit = createRateLimitMiddleware({
@@ -21,6 +46,7 @@ function createRouter({ healthController, apiController, webController, config, 
     maxRequests: 10,
     keyPrefix: 'checkout_upload',
     metrics,
+    store: sharedRateLimitStore,
   });
 
   // --- Health & Observability ---
@@ -32,6 +58,7 @@ function createRouter({ healthController, apiController, webController, config, 
   router.get('/', webController.renderHome);
   router.get('/catalog', webController.renderCatalog);
   router.get('/products/:id', webController.renderProductDetail);
+  router.get('/san-pham/:slug', webController.renderProductDetailBySlug);
   router.get('/combos', webController.renderCombos);
   router.get('/studio', webController.renderStudio);
 
@@ -79,6 +106,10 @@ function createRouter({ healthController, apiController, webController, config, 
   router.get('/api/v1/categories', apiController.listCategories);
   router.get('/api/v1/products', apiController.searchProducts);
   router.get('/api/v1/products/:id', apiController.getProduct);
+  router.get('/api/v1/products/:id/reviews', apiController.listProductReviews);
+  router.post('/api/v1/products/:id/reviews', requireAuth, apiController.createProductReview);
+  router.get('/api/v1/coupons/active', apiController.listActiveCoupons);
+  router.get('/api/v1/checkout/quote', requireAuth, apiController.quoteCheckout);
   router.get('/api/v1/combos', apiController.listCombos);
   router.get('/api/v1/assets/readiness', apiController.getAssetReadiness);
 
@@ -101,6 +132,10 @@ function createRouter({ healthController, apiController, webController, config, 
   // PayOS Webhook (Official v2 `data` envelope & Simulated Sandbox, HMAC-SHA256 verified, CSRF-exempt)
   router.post('/api/v1/webhooks/payos', apiController.handlePayOsWebhook);
   router.post('/api/v1/webhooks/payos/v2', apiController.handlePayOsOfficialWebhook);
+
+  // Event-driven Bank Transfer QR & Gmail Pub/Sub endpoints (fail-closed OFF until configured; CSRF-exempt, rawBody preserved)
+  router.post('/api/v1/webhooks/bank', apiController.handleBankWebhook);
+  router.post('/api/v1/webhooks/gmail-pubsub', apiController.handleGmailPubSubPush);
 
   // Preview Your Space Studio
   router.get('/api/v1/studio/presets', apiController.getStudioPresets);
@@ -135,6 +170,11 @@ function createRouter({ healthController, apiController, webController, config, 
     requireAdmin,
     apiController.adminManualPaymentReconcile
   );
+  router.post(
+    '/api/v1/admin/payments/simulate-gmail-notification',
+    requireAdmin,
+    apiController.adminSimulateGmailNotification
+  );
   router.post('/api/v1/admin/orders/expire-payos', requireAdmin, apiController.adminExpirePayOsOrders);
   router.post('/api/v1/admin/outbox/drain', requireAdmin, apiController.adminDrainOutbox);
   router.post('/api/v1/admin/outbox/:outboxId/replay', requireAdmin, apiController.adminReplayOutboxDlq);
@@ -147,6 +187,9 @@ function createRouter({ healthController, apiController, webController, config, 
   );
   router.post('/api/v1/admin/reconciliation/:orderId/resolve', requireAdmin, apiController.adminResolveReconciliation);
   router.post('/api/v1/admin/studio/purge-expired-uploads', requireAdmin, apiController.adminPurgeExpiredRoomUploads);
+  router.get('/api/v1/admin/coupons', requireAdmin, apiController.adminListCoupons);
+  router.post('/api/v1/admin/coupons', requireAdmin, apiController.adminCreateCoupon);
+  router.patch('/api/v1/admin/coupons/:code', requireAdmin, apiController.adminToggleCoupon);
 
   return router;
 }

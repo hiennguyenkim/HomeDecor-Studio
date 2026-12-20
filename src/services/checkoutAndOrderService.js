@@ -22,13 +22,14 @@ function generateOrderCode() {
   return `HDS-${stamp}-${suffix}`;
 }
 
-function hashCheckoutRequest({ paymentMethod, shipping }) {
+function hashCheckoutRequest({ paymentMethod, shipping, couponCode = '' }) {
   const canonical = JSON.stringify({
     paymentMethod,
     recipientName: shipping.recipientName,
     phone: shipping.phone,
     address: shipping.address,
     province: shipping.province,
+    couponCode: String(couponCode || '').trim().toUpperCase(),
   });
   return crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
 }
@@ -40,6 +41,8 @@ function decorateOrderBundle(bundle) {
       ...bundle.order,
       subtotalFormatted: formatVndDisplay(bundle.order.subtotalAmountVnd),
       discountFormatted: formatVndDisplay(bundle.order.discountAmountVnd),
+      couponDiscountFormatted: formatVndDisplay(bundle.order.couponDiscountVnd || '0'),
+      shippingFeeFormatted: formatVndDisplay(bundle.order.shippingFeeVnd || '0'),
       finalAmountFormatted: formatVndDisplay(bundle.order.finalAmountVnd),
     },
     items: bundle.items.map((it) => ({
@@ -60,7 +63,7 @@ function decorateOrderBundle(bundle) {
   };
 }
 
-function createCheckoutAndOrderService({ repository, cartService, paymentGatewayService, config, logger, metrics }) {
+function createCheckoutAndOrderService({ repository, cartService, paymentGatewayService, commerceExtrasService = null, config, logger, metrics }) {
   async function checkout(userId, input, { idempotencyKey, correlationId = null } = {}) {
     if (typeof idempotencyKey !== 'string' || idempotencyKey.trim().length < 8 || idempotencyKey.trim().length > 128) {
       throw new AppError('Idempotency-Key header is required (8..128 chars)', {
@@ -72,11 +75,23 @@ function createCheckoutAndOrderService({ repository, cartService, paymentGateway
     const cleanIdemKey = idempotencyKey.trim();
 
     const paymentMethod = String((input && input.paymentMethod) || 'COD').trim().toUpperCase();
-    if (paymentMethod !== PAYMENT_METHODS.COD && paymentMethod !== PAYMENT_METHODS.PAYOS) {
+    const bankQrEnabled = Boolean(config && config.features && config.features.bankTransferQr === true);
+    if (
+      paymentMethod !== PAYMENT_METHODS.COD &&
+      paymentMethod !== PAYMENT_METHODS.PAYOS &&
+      paymentMethod !== PAYMENT_METHODS.BANK_TRANSFER_QR
+    ) {
       throw new AppError('Unsupported payment method', {
         statusCode: 400,
         code: 'INVALID_PAYMENT_METHOD',
-        publicMessage: 'Phương thức thanh toán chỉ hỗ trợ COD hoặc PAYOS.',
+        publicMessage: 'Phương thức thanh toán không được hỗ trợ.',
+      });
+    }
+    if (paymentMethod === PAYMENT_METHODS.BANK_TRANSFER_QR && !bankQrEnabled) {
+      throw new AppError('BANK_TRANSFER_QR is disabled by feature flag', {
+        statusCode: 503,
+        code: 'BANK_TRANSFER_QR_DISABLED',
+        publicMessage: 'Phương thức chuyển khoản VietQR hiện đang tạm tắt.',
       });
     }
 
@@ -96,7 +111,8 @@ function createCheckoutAndOrderService({ repository, cartService, paymentGateway
       });
     }
 
-    const requestHash = hashCheckoutRequest({ paymentMethod, shipping });
+    const rawCouponCode = input && typeof input.couponCode === 'string' ? input.couponCode.trim().toUpperCase() : '';
+    const requestHash = hashCheckoutRequest({ paymentMethod, shipping, couponCode: rawCouponCode });
 
     const txResult = await repository.withTransaction(async (tx) => {
       // Serialize same-user concurrent idempotency bursts cleanly on InnoDB without blocking other customers
@@ -129,7 +145,37 @@ function createCheckoutAndOrderService({ repository, cartService, paymentGateway
         });
       }
 
-      const finalAmountBig = BigInt(cartSummary.finalTotalVnd);
+      // Compute shipping zone fee & optional manual coupon discount via BigInt VND (authoritative server-side)
+      let appliedCouponCode = null;
+      let couponDiscountVnd = '0';
+      let shippingFeeVnd = '0';
+      let shippingZone = 'INNER_CITY';
+      let totalDiscountVnd = cartSummary.discountVnd;
+      let finalTotalVnd = cartSummary.finalTotalVnd;
+
+      if (commerceExtrasService) {
+        const quote = commerceExtrasService.quoteCheckout({
+          province: shipping.province,
+          subtotalVnd: cartSummary.subtotalVnd,
+          comboDiscountVnd: cartSummary.discountVnd,
+          couponCode: rawCouponCode,
+        });
+        if (rawCouponCode && !quote.couponValid) {
+          throw new AppError(quote.couponReasonCode || 'INVALID_COUPON', {
+            statusCode: 400,
+            code: quote.couponReasonCode || 'INVALID_COUPON',
+            publicMessage: quote.couponMessage || 'Mã giảm giá không hợp lệ.',
+          });
+        }
+        appliedCouponCode = quote.couponCode || null;
+        couponDiscountVnd = quote.couponDiscountVnd || '0';
+        shippingFeeVnd = quote.shippingFeeVnd || '0';
+        shippingZone = quote.shippingZone || 'INNER_CITY';
+        totalDiscountVnd = quote.totalDiscountVnd;
+        finalTotalVnd = quote.finalTotalVnd;
+      }
+
+      const finalAmountBig = BigInt(finalTotalVnd);
       if (finalAmountBig <= 0n) {
         throw new AppError('Zero-VND order rejected by fail-closed policy', {
           statusCode: 400,
@@ -181,7 +227,10 @@ function createCheckoutAndOrderService({ repository, cartService, paymentGateway
       const orderCode = generateOrderCode();
       const now = new Date();
       const nowIso = formatUtcPlus7Iso(now);
-      const expiresAt = paymentMethod === PAYMENT_METHODS.PAYOS ? formatUtcPlus7Iso(computeOrderExpiresAt(now)) : null;
+      const expiresAt =
+        paymentMethod === PAYMENT_METHODS.PAYOS || paymentMethod === PAYMENT_METHODS.BANK_TRANSFER_QR
+          ? formatUtcPlus7Iso(computeOrderExpiresAt(now))
+          : null;
 
       // Authoritative conditional deduction in locked ASC order (`stock_quantity >= ?`)
       // Collect ledger records and persist them immediately AFTER `orders` parent row exists (FK fk_inv_logs_order).
@@ -215,8 +264,12 @@ function createCheckoutAndOrderService({ repository, cartService, paymentGateway
         status: ORDER_STATUSES.PENDING,
         paymentMethod,
         subtotalAmountVnd: cartSummary.subtotalVnd,
-        discountAmountVnd: cartSummary.discountVnd,
-        finalAmountVnd: cartSummary.finalTotalVnd,
+        discountAmountVnd: totalDiscountVnd,
+        couponCode: appliedCouponCode,
+        couponDiscountVnd,
+        shippingFeeVnd,
+        shippingZone,
+        finalAmountVnd: finalTotalVnd,
         shippingRecipientName: shipping.recipientName,
         shippingPhone: shipping.phone,
         shippingAddress: shipping.address,
@@ -251,14 +304,14 @@ function createCheckoutAndOrderService({ repository, cartService, paymentGateway
               orderId,
               orderCode,
               paymentMethod,
-              amountVnd: cartSummary.finalTotalVnd,
+              amountVnd: finalTotalVnd,
               expiresAt,
             })
           : paymentGatewayService.createInitialPaymentRecord({
               orderId,
               orderCode,
               paymentMethod,
-              amountVnd: cartSummary.finalTotalVnd,
+              amountVnd: finalTotalVnd,
               expiresAt,
             });
 
@@ -310,6 +363,10 @@ function createCheckoutAndOrderService({ repository, cartService, paymentGateway
           itemCount: orderItemsRecords.length,
         },
       });
+
+      if (appliedCouponCode && commerceExtrasService && typeof commerceExtrasService.consumeCouponUsage === 'function') {
+        commerceExtrasService.consumeCouponUsage(appliedCouponCode);
+      }
 
       if (metrics) metrics.increment('checkoutSuccessTotal');
       return { replayed: false, bundle };
@@ -535,12 +592,31 @@ function createCheckoutAndOrderService({ repository, cartService, paymentGateway
     for (const bundle of allOrders) {
       const o = bundle.order;
       if (
-        o.paymentMethod === PAYMENT_METHODS.PAYOS &&
+        (o.paymentMethod === PAYMENT_METHODS.PAYOS || o.paymentMethod === PAYMENT_METHODS.BANK_TRANSFER_QR) &&
         o.status === ORDER_STATUSES.PENDING &&
         o.expiresAt &&
         new Date(o.expiresAt).getTime() <= nowMs
       ) {
         if (
+          o.paymentMethod === PAYMENT_METHODS.BANK_TRANSFER_QR &&
+          (o.reconciliationStatus === 'MANUAL_REVIEW' || o.reconciliationStatus === 'MISMATCH_AMOUNT')
+        ) {
+          // Do NOT blindly cancel and restore stock while a late or mismatched incoming transfer awaits Admin review.
+          await repository.appendAuditLog({
+            actorUserId: null,
+            actorRole: 'SYSTEM_CRON',
+            action: 'BANK_QR_EXPIRY_DEFERRED_MANUAL_REVIEW',
+            entityType: 'ORDER',
+            entityId: o.id,
+            correlationId,
+            metadata: { orderCode: o.orderCode, reconciliationStatus: o.reconciliationStatus },
+          });
+          deferredForManualReviewIds.push(o.id);
+          continue;
+        }
+
+        if (
+          o.paymentMethod === PAYMENT_METHODS.PAYOS &&
           config &&
           config.payments &&
           config.payments.payosMode === 'live' &&
@@ -571,13 +647,22 @@ function createCheckoutAndOrderService({ repository, cartService, paymentGateway
           }
         }
 
-        await transitionOrder(o.id, {
-          toStatus: ORDER_STATUSES.CANCELLED,
-          cancellationReason: 'CRON_TIMEOUT_15M',
-          actor: { id: null, role: 'SYSTEM_CRON' },
-          correlationId,
-        });
-        expiredIds.push(o.id);
+        try {
+          await transitionOrder(o.id, {
+            toStatus: ORDER_STATUSES.CANCELLED,
+            cancellationReason: 'CRON_TIMEOUT_15M',
+            actor: { id: null, role: 'SYSTEM_CRON' },
+            correlationId,
+          });
+          expiredIds.push(o.id);
+        } catch (err) {
+          // Concurrent bank payment or customer cancel may settle the order between listAllOrders() and tx lock.
+          if (err && err.code === 'ILLEGAL_TRANSITION') {
+            deferredForManualReviewIds.push(o.id);
+            continue;
+          }
+          throw err;
+        }
       }
     }
     return {

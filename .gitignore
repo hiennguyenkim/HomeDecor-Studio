@@ -1,5 +1,7 @@
 # Dependencies
 node_modules/
+/public/
+/.vercel/
 
 # Local environment & secrets (NEVER commit real credentials)
 .env

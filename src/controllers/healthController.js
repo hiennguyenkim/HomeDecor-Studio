@@ -39,8 +39,21 @@ function createHealthController({ config, mysqlReadinessService, runtimeState, m
           correlationId: req.correlationId,
           checks: {
             runtimeTimezone: { status: 'SKIPPED', ready: false },
-            storage: { driver: config.storage.driver, status: 'SHUTTING_DOWN', ready: false },
-            mysql: { scope: 'connection', status: 'SHUTTING_DOWN', ready: false, reason: 'SERVER_SHUTTING_DOWN' },
+          storage: {
+            driver: config.storage.driver,
+            dialect: config.db.enabled ? config.db.dialect : null,
+            compatibility:
+              config.db.enabled && config.db.dialect === 'tidb' ? 'MYSQL_8_COMPATIBLE' : null,
+            status: 'SHUTTING_DOWN',
+            ready: false,
+          },
+          mysql: {
+            scope: 'connection',
+            dialect: config.db.enabled ? config.db.dialect : null,
+            status: 'SHUTTING_DOWN',
+            ready: false,
+            reason: 'SERVER_SHUTTING_DOWN',
+          },
           },
           timestamp,
         });
@@ -71,6 +84,9 @@ function createHealthController({ config, mysqlReadinessService, runtimeState, m
         storageReady = config.storage.driver === 'memory';
       }
 
+      const dialect = config.db.enabled ? config.db.dialect : null;
+      const compatibility =
+        config.db.enabled && config.db.dialect === 'tidb' ? 'MYSQL_8_COMPATIBLE' : null;
       const ready = Boolean(tzCheck.ready && storageReady);
       return res.status(ready ? 200 : 503).json({
         status: ready ? 'READY' : 'NOT_READY',
@@ -81,10 +97,15 @@ function createHealthController({ config, mysqlReadinessService, runtimeState, m
           runtimeTimezone: tzCheck,
           storage: {
             driver: config.storage.driver,
+            dialect,
+            compatibility,
             qualificationTag: repository.qualificationTag,
             ready: storageReady,
           },
-          mysql: mysqlPublic,
+          mysql: {
+            ...mysqlPublic,
+            dialect,
+          },
         },
         timestamp,
       });
@@ -146,6 +167,21 @@ function createHealthController({ config, mysqlReadinessService, runtimeState, m
         '# HELP hds_worker_job_errors_total Total background worker job executions failed',
         '# TYPE hds_worker_job_errors_total counter',
         `hds_worker_job_errors_total ${c.workerJobErrorsTotal}`,
+        '# HELP hds_bank_notif_untrusted_total Bank/Gmail notifications rejected for untrusted source',
+        '# TYPE hds_bank_notif_untrusted_total counter',
+        `hds_bank_notif_untrusted_total ${c.bankNotifUntrustedTotal || 0}`,
+        '# HELP hds_bank_notif_amount_mismatch_total Bank/Gmail notifications flagged for amount mismatch',
+        '# TYPE hds_bank_notif_amount_mismatch_total counter',
+        `hds_bank_notif_amount_mismatch_total ${c.bankNotifAmountMismatchTotal || 0}`,
+        '# HELP hds_bank_notif_duplicate_total Bank/Gmail duplicate source or transaction notifications',
+        '# TYPE hds_bank_notif_duplicate_total counter',
+        `hds_bank_notif_duplicate_total ${c.bankNotifDuplicateTotal || 0}`,
+        '# HELP hds_db_pool_acquire_timeout_total Database pool acquire timeout events',
+        '# TYPE hds_db_pool_acquire_timeout_total counter',
+        `hds_db_pool_acquire_timeout_total ${c.dbPoolAcquireTimeoutTotal || 0}`,
+        '# HELP hds_worker_last_heartbeat_epoch_sec Unix epoch seconds of last completed background worker cycle',
+        '# TYPE hds_worker_last_heartbeat_epoch_sec gauge',
+        `hds_worker_last_heartbeat_epoch_sec ${(snap.gauges && snap.gauges.workerLastHeartbeatEpochSec) || 0}`,
         '# HELP hds_readiness_quarantined_destroy_failures_total SA Gate 0 operational monitor for forceDestroy failures',
         '# TYPE hds_readiness_quarantined_destroy_failures_total counter',
         `hds_readiness_quarantined_destroy_failures_total ${readinessQuarantinedDestroyFailures}`,

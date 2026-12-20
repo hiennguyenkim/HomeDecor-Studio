@@ -14,13 +14,19 @@ function createRepository({ config, pool = null, seedDefaultAccounts = true }) {
         user: config.db.user,
         password: config.db.password,
         database: config.db.database,
+        dialect: config.db.dialect || 'mysql',
+        connectionLimit: config.db.dialect === 'tidb' ? config.db.connectionLimit : undefined,
         connectTimeout: config.db.connectTimeoutMs,
         ssl: config.db.ssl,
         sslCaPem: config.db.sslCaPem,
         sslCaPath: config.db.sslCaPath,
         sslVerifyIdentity: config.db.sslVerifyIdentity,
       });
-    return createMysqlStoreRepository({ pool: managedPool, dbConfig: config.db });
+    return createMysqlStoreRepository({
+      pool: managedPool,
+      dbConfig: config.db,
+      bankQrSimulationEnabled: Boolean(config.features && config.features.bankQrSimulationEnabled),
+    });
   }
   return createMemoryStoreRepository({ seedDefaultAccounts });
 }

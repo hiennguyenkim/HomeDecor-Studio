@@ -3,6 +3,11 @@
 const crypto = require('node:crypto');
 const { z } = require('zod');
 const { AppError } = require('../middlewares/errorHandler');
+const { isSimulationEnvironmentAllowed } = require('../config/env');
+const { validateGmailPubSubPush } = require('../infra/gmailReconciliationAdapter');
+const { verifyGooglePubSubOidcJwt, createGoogleJwksCache } = require('../infra/gmailOidcAndApiClient');
+
+const defaultGoogleJwksCache = createGoogleJwksCache();
 
 function hashGuestToken(sessionId) {
   if (!sessionId) return null;
@@ -21,6 +26,8 @@ function createApiController({
   previewStudioService,
   reconciliationService,
   adminService,
+  commerceExtrasService = null,
+  repository,
   config,
 }) {
   return Object.freeze({
@@ -610,6 +617,101 @@ function createApiController({
       }
     },
 
+    async adminSimulateGmailNotification(req, res, next) {
+      try {
+        // Strict 4-layer fail-closed simulation gate (SA Decision HDS-MASTER-02):
+        // 1. requireAdmin + CSRF enforced on route/middleware
+        // 2. Environment strictly restricted to VERCEL_ENV=preview OR (local without VERCEL/VERCEL_ENV and NODE_ENV!=production)
+        const runtimeVercelEnv =
+          config && config.runtime ? config.runtime.vercelEnv : process.env.VERCEL_ENV || null;
+        const runtimeIsVercel =
+          config && config.runtime
+            ? Boolean(config.runtime.isVercel)
+            : process.env.VERCEL === '1' || process.env.VERCEL === 'true';
+        if (
+          !isSimulationEnvironmentAllowed({
+            nodeEnv: config ? config.nodeEnv : process.env.NODE_ENV,
+            vercelEnv: runtimeVercelEnv,
+            isVercel: runtimeIsVercel,
+          })
+        ) {
+          throw new AppError(
+            'Gmail notification simulation is forbidden outside Preview or local non-production environments',
+            {
+              statusCode: 403,
+              code: 'SIMULATION_FORBIDDEN_IN_PRODUCTION',
+              publicMessage: 'Tính năng giả lập email ngân hàng bị khóa ở môi trường này.',
+            }
+          );
+        }
+        // 3. Explicit BANK_QR_SIMULATION_ENABLED=true AND FEATURE_BANK_TRANSFER_QR=true
+        if (!config || !config.features || config.features.bankQrSimulationEnabled !== true) {
+          throw new AppError('Gmail simulation disabled (BANK_QR_SIMULATION_ENABLED=false)', {
+            statusCode: 403,
+            code: 'BANK_QR_SIMULATION_DISABLED',
+            publicMessage: 'Cờ giả lập đối soát Gmail đang tắt.',
+          });
+        }
+        if (config.features.bankTransferQr !== true) {
+          throw new AppError('BANK_TRANSFER_QR is disabled by feature flag', {
+            statusCode: 503,
+            code: 'BANK_TRANSFER_QR_DISABLED',
+            publicMessage: 'Phương thức chuyển khoản VietQR hiện đang tắt.',
+          });
+        }
+        // 4. Strictly disallowed when PayOS Live is enabled
+        if (
+          !config.payments ||
+          config.payments.payosMode !== 'simulated' ||
+          config.payments.payosLiveEnabled === true
+        ) {
+          throw new AppError('Simulation forbidden when PayOS Live is active', {
+            statusCode: 403,
+            code: 'SIMULATION_FORBIDDEN_WITH_LIVE_PAYMENTS',
+            publicMessage: 'Không thể giả lập đối soát khi chế độ thanh toán thật đang bật.',
+          });
+        }
+        const message = req.body && req.body.message;
+        if (!message || typeof message !== 'object') {
+          throw new AppError('Missing synthetic Gmail message fixture', {
+            statusCode: 400,
+            code: 'INVALID_SIMULATION_MESSAGE',
+            publicMessage: 'Thiếu dữ liệu fixture thông báo email giả lập.',
+          });
+        }
+        const result = await paymentGatewayService.processGmailNotificationMessage({
+          message,
+          parserId: req.body && typeof req.body.parserId === 'string' ? req.body.parserId.trim() : null,
+          correlationId: req.correlationId,
+          nowMs: req.body && req.body.simulateNowMs ? Number(req.body.simulateNowMs) : Date.now(),
+        });
+        if (req.user && repository && typeof repository.appendAuditLog === 'function') {
+          // Record explicit simulated audit marker without raw email body/HTML/account number
+          await repository.appendAuditLog({
+            actorUserId: req.user.id,
+            actorRole: req.user.role,
+            action: 'ADMIN_GMAIL_NOTIFICATION_SIMULATED',
+            entityType: 'BANK_PAYMENT_NOTIFICATION',
+            entityId: String(result.sourceEventId || 'UNKNOWN').slice(0, 64),
+            correlationId: req.correlationId,
+            metadata: {
+              simulated: true,
+              environmentTag: 'TEST_SIMULATED',
+              outcome: result.outcome || null,
+              orderId: result.orderId || null,
+            },
+          });
+        }
+        return res.status(200).json({
+          ...result,
+          simulated: true,
+          environmentTag: 'TEST_SIMULATED',
+        });
+      } catch (err) {
+        return next(err);
+      }
+    },
+
     async adminVerifyProviderPaymentStatus(req, res, next) {
       try {
         const result = await reconciliationService.verifyProviderPaymentStatus(req.params.orderId);
@@ -758,6 +860,176 @@ function createApiController({
           correlationId: req.correlationId,
         });
         return res.status(200).json(result);
+      } catch (err) {
+        return next(err);
+      }
+    },
+
+    // --- Event-driven Bank Transfer QR Webhooks (fail-closed until configured & migration 004 approved) ---
+    async handleBankWebhook(req, res, next) {
+      try {
+        const sig = req.get('x-bank-signature') || req.get('x-sepay-signature') || req.get('x-webhook-signature') || '';
+        const rawBody = typeof req.rawBody === 'string' ? req.rawBody : '';
+        const result = await paymentGatewayService.processBankWebhookEvent({
+          rawBody,
+          signatureHeader: sig,
+          correlationId: req.correlationId,
+        });
+        const status = result && result.accepted === false ? 202 : 200;
+        return res.status(status).json(result);
+      } catch (err) {
+        return next(err);
+      }
+    },
+
+    async handleGmailPubSubPush(req, res, next) {
+      try {
+        const paymentsCfg = (config && config.payments) || {};
+        const expectedEmail = paymentsCfg.gmailPubSubExpectedEmail || null;
+        if (!expectedEmail) {
+          throw new AppError('Gmail Pub/Sub push endpoint is disabled (GMAIL_PUBSUB_EXPECTED_EMAIL not configured)', {
+            statusCode: 503,
+            code: 'GMAIL_PUBSUB_DISABLED',
+            publicMessage: 'Kênh thông báo Gmail Pub/Sub chưa được cấu hình.',
+          });
+        }
+        const mustVerifyOidc =
+          Boolean(paymentsCfg.gmailPubSubVerifyOidc) || (config && config.nodeEnv === 'production');
+        if (mustVerifyOidc) {
+          const oidc = await verifyGooglePubSubOidcJwt({
+            authorizationHeader: req.get('authorization') || '',
+            expectedAudience: paymentsCfg.gmailPubSubOidcAudience || '',
+            expectedServiceAccount: paymentsCfg.gmailPubSubOidcServiceAccount || '',
+            jwksCache: defaultGoogleJwksCache,
+          });
+          if (!oidc.valid) {
+            throw new AppError(`Invalid Gmail Pub/Sub OIDC token (${oidc.reason})`, {
+              statusCode: oidc.statusCode || 401,
+              code: oidc.reason,
+              publicMessage: 'Xác thực OIDC của Gmail Pub/Sub không hợp lệ.',
+            });
+          }
+        }
+        const check = validateGmailPubSubPush({ body: req.body, expectedEmailAddress: expectedEmail });
+        if (!check.valid) {
+          const status = check.reason === 'PUBSUB_MAILBOX_MISMATCH' ? 403 : 400;
+          throw new AppError(`Invalid Gmail Pub/Sub notification (${check.reason})`, {
+            statusCode: status,
+            code: check.reason,
+            publicMessage: 'Thông báo Gmail Pub/Sub không hợp lệ.',
+          });
+        }
+        return res.status(200).json({
+          accepted: true,
+          mode: 'EVENT_DRIVEN_READONLY_MAILBOX',
+          oidcVerified: mustVerifyOidc,
+          gmailApiSyncEnabled: Boolean(paymentsCfg.gmailApiSyncEnabled),
+          historyId: check.historyId,
+          messageId: check.messageId,
+        });
+      } catch (err) {
+        return next(err);
+      }
+    },
+    // --- E-Commerce Extras: Coupons, Shipping Quote & Product Reviews ---
+    listActiveCoupons(_req, res) {
+      return res.status(200).json({
+        coupons: commerceExtrasService ? commerceExtrasService.listActiveCouponsPublic() : [],
+      });
+    },
+
+    async quoteCheckout(req, res, next) {
+      try {
+        if (!req.user) {
+          return res.status(401).json({ error: { code: 'AUTH_REQUIRED', message: 'Vui lòng đăng nhập.' } });
+        }
+        const cartSummary = await cartService.buildCartSummary(req.user.id);
+        const quote = commerceExtrasService
+          ? commerceExtrasService.quoteCheckout({
+              province: typeof req.query.province === 'string' ? req.query.province : '',
+              subtotalVnd: cartSummary.subtotalVnd,
+              comboDiscountVnd: cartSummary.discountVnd,
+              couponCode: typeof req.query.couponCode === 'string' ? req.query.couponCode : '',
+            })
+          : {
+              subtotalVnd: cartSummary.subtotalVnd,
+              subtotalFormatted: cartSummary.subtotalFormatted,
+              comboDiscountVnd: cartSummary.discountVnd,
+              comboDiscountFormatted: cartSummary.discountFormatted,
+              couponDiscountVnd: '0',
+              couponDiscountFormatted: '0 ₫',
+              shippingFeeVnd: '0',
+              shippingFeeFormatted: '0 ₫',
+              shippingZoneLabel: 'Nội thành TP.HCM / Hà Nội (Miễn phí)',
+              totalDiscountVnd: cartSummary.discountVnd,
+              totalDiscountFormatted: cartSummary.discountFormatted,
+              finalTotalVnd: cartSummary.finalTotalVnd,
+              finalTotalFormatted: cartSummary.finalTotalFormatted,
+              couponValid: true,
+              couponMessage: null,
+            };
+        return res.status(200).json({ quote });
+      } catch (err) {
+        return next(err);
+      }
+    },
+
+    async listProductReviews(req, res, next) {
+      try {
+        await catalogService.getProductById(req.params.id);
+        const data = commerceExtrasService
+          ? commerceExtrasService.listProductReviews(req.params.id)
+          : { reviews: [], stats: { count: 0, averageRating: 0, distribution: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 } } };
+        return res.status(200).json(data);
+      } catch (err) {
+        return next(err);
+      }
+    },
+
+    async createProductReview(req, res, next) {
+      try {
+        const product = await catalogService.getProductById(req.params.id);
+        const userOrders = await checkoutAndOrderService.listUserOrders(req.user.id);
+        const hasPurchased = (userOrders || []).some(
+          (b) =>
+            b.order.status !== 'CANCELLED' &&
+            Array.isArray(b.items) &&
+            b.items.some((it) => it.productId === product.id)
+        );
+        const created = commerceExtrasService.createProductReview({
+          productId: product.id,
+          user: req.user,
+          input: req.body,
+          hasPurchased,
+        });
+        return res.status(201).json(created);
+      } catch (err) {
+        return next(err);
+      }
+    },
+
+    adminListCoupons(_req, res) {
+      return res.status(200).json({
+        coupons: commerceExtrasService ? commerceExtrasService.listAllCouponsAdmin() : [],
+      });
+    },
+
+    adminCreateCoupon(req, res, next) {
+      try {
+        const coupon = commerceExtrasService.createCoupon(req.body);
+        return res.status(201).json({ coupon });
+      } catch (err) {
+        return next(err);
+      }
+    },
+
+    adminToggleCoupon(req, res, next) {
+      try {
+        const coupon = commerceExtrasService.toggleCouponActive(
+          req.params.code,
+          Boolean(req.body && req.body.isActive)
+        );
+        return res.status(200).json({ coupon });
       } catch (err) {
         return next(err);
       }
